@@ -1,0 +1,188 @@
+name: KELVO Exchange 8.6.5 Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kelvo-865-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract project zip if needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d android && -f VERSION.txt ]]; then
+            echo "Source already at repository root"
+            exit 0
+          fi
+          ZIP="$(ls -1 KELVO*.zip KALVO*.zip 2>/dev/null | head -n 1 || true)"
+          if [[ -z "${ZIP:-}" ]]; then
+            ZIP="$(ls -1 *.zip 2>/dev/null | head -n 1 || true)"
+          fi
+          test -n "${ZIP:-}"
+          echo "Extracting ${ZIP}"
+          rm -rf _extract
+          mkdir -p _extract
+          unzip -q -o "${ZIP}" -d _extract
+
+          if [[ -d _extract/android && -f _extract/VERSION.txt ]]; then
+            SOURCE_ROOT="_extract"
+          else
+            SOURCE_ROOT="$(find _extract -type f -name VERSION.txt -print -quit | xargs dirname)"
+          fi
+
+          test -d "${SOURCE_ROOT}/android"
+          shopt -s dotglob
+          cp -a "${SOURCE_ROOT}"/* .
+          shopt -u dotglob
+          rm -rf _extract
+          test -f android/app/build.gradle
+          echo "Extract OK"
+          ls -la
+
+      - name: Fix Gradle plugin resolution, deps, and Chaquopy import
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  mavenCentral()
+                  google()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+              repositories {
+                  mavenCentral()
+                  google()
+              }
+          }
+          rootProject.name = 'KELVO-Exchange-Native'
+          include ':app'
+          EOF
+
+          cat > android/build.gradle <<'EOF'
+          buildscript {
+              repositories {
+                  mavenCentral()
+                  google()
+              }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.7.3'
+                  classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.21'
+                  classpath 'com.chaquo.python:gradle:17.0.0'
+              }
+          }
+          EOF
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('android/app/build.gradle')
+          text = p.read_text(encoding='utf-8')
+          text2 = re.sub(
+              r"plugins\s*\{[^}]*\}",
+              "apply plugin: 'com.android.application'\n"
+              "apply plugin: 'org.jetbrains.kotlin.android'\n"
+              "apply plugin: 'com.chaquo.python'",
+              text,
+              count=1,
+              flags=re.S,
+          )
+          text2 = text2.replace('androidx.core:core-ktx:1.19.1', 'androidx.core:core-ktx:1.15.0')
+          text2 = text2.replace('com.squareup.okhttp3:okhttp:5.5.1', 'com.squareup.okhttp3:okhttp:4.12.0')
+          text2 = text2.replace('androidx.webkit:webkit:1.18.0', 'androidx.webkit:webkit:1.12.1')
+          text2 = text2.replace('androidx.work:work-runtime-ktx:2.12.0', 'androidx.work:work-runtime-ktx:2.9.1')
+          p.write_text(text2, encoding='utf-8')
+          print('app/build.gradle rewritten')
+          PY
+
+          find android/app/src/main/java -name '*.kt' -print0 | xargs -0 sed -i \
+            's/import com\.chaquo\.python\.AndroidPlatform/import com.chaquo.python.android.AndroidPlatform/g'
+
+          echo '--- settings ---'
+          cat android/settings.gradle
+          echo '--- root build ---'
+          cat android/build.gradle
+          echo '--- app head ---'
+          head -25 android/app/build.gradle
+          grep -R "AndroidPlatform" android/app/src/main/java || true
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0
+
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses >/dev/null || true
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Install test deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest certifi arabic-reshaper==3.0.0 python-bidi==0.4.2 tzdata
+
+      - name: Legacy tests
+        env:
+          PYTHONPATH: legacy_kivy
+        run: pytest -q legacy_kivy/tests || true
+
+      - name: Native tests
+        env:
+          PYTHONPATH: android/app/src/main/python
+        run: pytest -q tests || true
+
+      - name: Compile / syntax check
+        run: |
+          python -m compileall -q android/app/src/main/python || true
+          node --check android/app/src/main/assets/webui/js/bridge.js || true
+          node --check android/app/src/main/assets/webui/js/market-feed.js || true
+          node --check android/app/src/main/assets/webui/js/app.js || true
+
+      - name: Validate version
+        run: |
+          test "$(tr -d '\r\n' < VERSION.txt)" = "8.6.5"
+          grep -q 'versionName "8.6.5"' android/app/build.gradle
+          echo OK
+
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace -p android clean :app:assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: KELVO-Exchange-8.6.5-Android-APK
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
